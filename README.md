@@ -1,5 +1,9 @@
 # Bagwatch for Home Assistant
 
+This is a **fork** of [SmolinskiP/ha-bagwatch](https://github.com/SmolinskiP/ha-bagwatch) that adds **Trading 212 as a price source for stocks you already hold** there. It does **not** import your T212 portfolio, quantities, or trades. You still enter buy/sell transactions in Bagwatch; T212 is only used for live prices of matching open positions.
+
+The upstream project is unchanged. Do not open this as a drop-in replacement unless you want the Trading 212 provider.
+
 <img width="1904" height="1066" alt="Showcase" src="https://github.com/user-attachments/assets/f5155644-fabd-4e70-97ae-408cf509ed14" />
 
 Bagwatch is a Home Assistant integration for tracking stocks, ETFs, and crypto without turning your setup into a spreadsheet graveyard.
@@ -18,7 +22,7 @@ If you already live inside Home Assistant, Bagwatch lets your portfolio live the
 - **Stocks, ETFs, and crypto** - One integration for the assets most people actually care about
 - **Delete Position action** - Remove a tracked asset cleanly from the device view
 - **Base currency support** - Keep portfolio stats in the currency you actually want to see
-- **Multi-provider setup** - Use Yahoo Finance or Twelve Data as the primary market data provider
+- **Multi-provider setup** - Use Yahoo Finance, Twelve Data, or Trading 212 as the primary market data provider
 - **Optional CoinGecko crypto routing** - Keep crypto on the primary provider or use CoinGecko first with fallback to the selected primary provider
 - **Dashboard-ready sensors** - Built to work nicely with cards, charts, statistics, and automations
 - **Home Assistant-native setup** - Config flow, options flow, devices, entities, and HACS-friendly structure
@@ -87,7 +91,7 @@ Before you start, you need:
 
 - a working Home Assistant instance
 - access to HACS or your Home Assistant `config` directory
-- optionally, a Twelve Data API key
+- optionally, a Trading 212 API key **and** secret (Settings → API (Beta) in the T212 app; grant at least portfolio / account data, read-only)
 - optionally, a CoinGecko API key for crypto
 
 By default, Bagwatch starts with:
@@ -97,10 +101,13 @@ By default, Bagwatch starts with:
 
 That means you can install it and start testing without entering API keys immediately.
 
-Bagwatch currently supports two primary provider modes:
+Bagwatch currently supports three primary provider modes:
 
 - **Yahoo Finance (experimental)** for stocks, ETFs, crypto, and FX without a Twelve Data key
 - **Twelve Data** for stocks, ETFs, crypto, and FX with an API key
+- **Trading 212** for live prices of stocks and ETFs you currently hold in that account (FX still uses Yahoo Finance)
+
+Trading 212 cannot quote a ticker you do not hold. Unmatched Bagwatch symbols are skipped until they appear as an open T212 position, or until you set an exact provider symbol such as `t212:AAPL_US_EQ`.
 
 For crypto, you can either:
 
@@ -111,6 +118,7 @@ Get your keys here:
 
 - https://twelvedata.com/
 - https://www.coingecko.com/en/api
+- https://helpcentre.trading212.com/hc/en-us/articles/14584770928157-Trading-212-API-key
 
 ## Installation
 
@@ -151,12 +159,13 @@ config/
 1. Add the `Bagwatch` integration from `Settings > Devices & services`.
 2. Choose the primary market data provider.
 3. Leave the Twelve Data API key empty if you keep the default Yahoo Finance setup, or enter it if you switch to Twelve Data.
-4. Choose the crypto price strategy.
-5. Optionally enter your CoinGecko API key.
-6. Choose the base currency for the portfolio.
-7. Set the refresh interval.
-8. Finish the integration setup.
-9. Open the integration and add transactions one by one.
+4. If you select Trading 212, enter the API key, API secret, and live vs practice environment. Leave the secret blank when editing options to keep the stored secret.
+5. Choose the crypto price strategy.
+6. Optionally enter your CoinGecko API key.
+7. Choose the base currency for the portfolio.
+8. Set the refresh interval.
+9. Finish the integration setup.
+10. Open the integration and add transactions one by one.
 
 Each transaction includes:
 
@@ -175,6 +184,7 @@ Provider symbol tips:
 
 - use `cg:bitcoin` for an exact CoinGecko crypto id
 - use `yf:PKN.WA` or `yahoo:BTC-USD` for an exact Yahoo Finance symbol
+- use `t212:AAPL_US_EQ` for an exact Trading 212 listing when short names collide
 - use an exact provider symbol when the user-facing symbol is ambiguous
 
 Pence and other minor units:
@@ -227,6 +237,7 @@ python scripts\test_coingecko.py coins --match bitcoin
 python scripts\test_yahoo_finance.py quote
 python scripts\test_yahoo_finance.py fx
 python scripts\test_all_providers.py
+python scripts\test_trading212.py
 ```
 
 This is useful when you want to confirm symbol formats, API keys, or provider responses before blaming the integration.
@@ -236,6 +247,7 @@ This is useful when you want to confirm symbol formats, API keys, or provider re
 - Bagwatch is focused on practical portfolio tracking inside Home Assistant.
 - A tracked asset can be removed using the `Delete Position` action on the asset device.
 - Yahoo Finance support is experimental and unofficial, so it may break if Yahoo changes its endpoints.
+- Trading 212 prices come from open positions only. The public API cannot quote a ticker you do not hold. FX conversion still uses Yahoo Finance.
 - The current accounting model is intentionally simple and useful: transaction-based, without turning the integration into accounting software.
 
 ## Star History

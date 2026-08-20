@@ -29,6 +29,7 @@ from .const import (
     LEGACY_CRYPTO_PROVIDER_TWELVE_ONLY,
     PROVIDER_TWELVE_DATA,
     PROVIDER_YAHOO_FINANCE,
+    PROVIDER_TRADING212,
 )
 from .models import (
     AssetConfig,
@@ -49,6 +50,7 @@ from .models import (
 from .provider import (
     CoinGeckoClient,
     MarketDataError,
+    Trading212Client,
     TwelveDataClient,
     YahooFinanceClient,
 )
@@ -96,12 +98,14 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
         twelve_data_client: TwelveDataClient,
         coingecko_client: CoinGeckoClient,
         yahoo_finance_client: YahooFinanceClient,
+        trading212_client: Trading212Client,
     ) -> None:
         """Initialize the coordinator."""
         self.config_entry = entry
         self._twelve_data_client = twelve_data_client
         self._coingecko_client = coingecko_client
         self._yahoo_finance_client = yahoo_finance_client
+        self._trading212_client = trading212_client
         self._portfolio_name = str(
             self._entry_value(CONF_PORTFOLIO_NAME, DEFAULT_PORTFOLIO_NAME)
         ).strip()
@@ -339,27 +343,41 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
                 self._twelve_data_client.async_get_quote(asset.to_provider_query())
                 for asset in assets
             ]
-        elif self._provider == PROVIDER_YAHOO_FINANCE:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            quotes: dict[str, MarketQuote] = {}
+            for asset, result in zip(assets, results, strict=True):
+                if isinstance(result, Exception):
+                    _LOGGER.warning(
+                        "Skipping asset '%s' because quote fetch failed: %s",
+                        asset.display_name,
+                        result,
+                    )
+                    continue
+                quotes[asset.key] = result
+            return quotes
+
+        if self._provider == PROVIDER_YAHOO_FINANCE:
             tasks = [
                 self._yahoo_finance_client.async_get_quote(asset)
                 for asset in assets
             ]
-        else:
-            raise MarketDataError(f"Unsupported provider configured: {self._provider}")
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            quotes = {}
+            for asset, result in zip(assets, results, strict=True):
+                if isinstance(result, Exception):
+                    _LOGGER.warning(
+                        "Skipping asset '%s' because quote fetch failed: %s",
+                        asset.display_name,
+                        result,
+                    )
+                    continue
+                quotes[asset.key] = result
+            return quotes
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        quotes: dict[str, MarketQuote] = {}
-        for asset, result in zip(assets, results, strict=True):
-            if isinstance(result, Exception):
-                _LOGGER.warning(
-                    "Skipping asset '%s' because quote fetch failed: %s",
-                    asset.display_name,
-                    result,
-                )
-                continue
-            quotes[asset.key] = result
+        if self._provider == PROVIDER_TRADING212:
+            return await self._trading212_client.async_get_quotes(assets)
 
-        return quotes
+        raise MarketDataError(f"Unsupported provider configured: {self._provider}")
 
     async def _async_fetch_quotes_for_holdings(
         self,
@@ -468,7 +486,7 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
                 source_currency,
                 target_currency,
             )
-        if self._provider == PROVIDER_YAHOO_FINANCE:
+        if self._provider in (PROVIDER_YAHOO_FINANCE, PROVIDER_TRADING212):
             return await self._yahoo_finance_client.async_get_exchange_rate(
                 source_currency,
                 target_currency,

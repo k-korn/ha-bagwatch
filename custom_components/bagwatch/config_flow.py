@@ -45,6 +45,9 @@ from .const import (
     CONF_SCAN_INTERVAL,
     CONF_SETTLEMENT_BASE_AMOUNT,
     CONF_SYMBOL,
+    CONF_T212_API_KEY,
+    CONF_T212_API_SECRET,
+    CONF_T212_ENVIRONMENT,
     CONF_TRADE_DATE,
     CONF_TRANSACTION_TYPE,
     CONF_UNIT_PRICE,
@@ -55,14 +58,17 @@ from .const import (
     DEFAULT_PORTFOLIO_NAME,
     DEFAULT_PROVIDER,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_T212_ENVIRONMENT,
     DEFAULT_TRANSACTION_TYPE,
     DOMAIN,
     LEGACY_CRYPTO_PROVIDER_COINGECKO_THEN_TWELVE,
     LEGACY_CRYPTO_PROVIDER_TWELVE_ONLY,
+    PROVIDER_TRADING212,
     PROVIDER_TWELVE_DATA,
     SUPPORTED_ASSET_TYPES,
     SUPPORTED_CRYPTO_PRICE_PROVIDERS,
     SUPPORTED_PROVIDERS,
+    SUPPORTED_T212_ENVIRONMENTS,
     SUPPORTED_TRANSACTION_TYPES,
 )
 from .models import (
@@ -116,6 +122,23 @@ def _basic_schema(defaults: dict[str, Any]) -> vol.Schema:
             CONF_API_KEY,
             default=defaults.get(CONF_API_KEY, ""),
         ): str,
+        vol.Optional(
+            CONF_T212_API_KEY,
+            default=defaults.get(CONF_T212_API_KEY, ""),
+        ): str,
+        vol.Optional(
+            CONF_T212_API_SECRET,
+            default="",
+        ): TextSelector(TextSelectorConfig(type="password")),
+        vol.Required(
+            CONF_T212_ENVIRONMENT,
+            default=defaults.get(CONF_T212_ENVIRONMENT, DEFAULT_T212_ENVIRONMENT),
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=SUPPORTED_T212_ENVIRONMENTS,
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
         vol.Required(
             CONF_CRYPTO_PRICE_PROVIDER,
             default=_normalize_crypto_price_provider_value(
@@ -235,7 +258,10 @@ def _clean_optional_number(value: Any) -> str | None:
         raise PortfolioValidationError(f"Invalid numeric value: {value!r}") from err
 
 
-def _normalize_basic_input(user_input: dict[str, Any]) -> dict[str, Any]:
+def _normalize_basic_input(
+    user_input: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Normalize and validate the main integration settings."""
     provider = str(user_input[CONF_PROVIDER]).strip()
     if provider not in SUPPORTED_PROVIDERS:
@@ -244,6 +270,21 @@ def _normalize_basic_input(user_input: dict[str, Any]) -> dict[str, Any]:
     api_key = str(user_input.get(CONF_API_KEY, "")).strip()
     if provider == PROVIDER_TWELVE_DATA and not api_key:
         raise PortfolioValidationError("Twelve Data API key is required")
+
+    existing = existing or {}
+    t212_api_key = str(user_input.get(CONF_T212_API_KEY, "")).strip()
+    t212_api_secret = str(user_input.get(CONF_T212_API_SECRET, "")).strip()
+    if not t212_api_secret:
+        t212_api_secret = str(existing.get(CONF_T212_API_SECRET, "")).strip()
+    t212_environment = str(
+        user_input.get(CONF_T212_ENVIRONMENT, DEFAULT_T212_ENVIRONMENT)
+    ).strip().lower() or DEFAULT_T212_ENVIRONMENT
+    if t212_environment not in SUPPORTED_T212_ENVIRONMENTS:
+        raise PortfolioValidationError(
+            f"Unsupported Trading 212 environment: {t212_environment}"
+        )
+    if provider == PROVIDER_TRADING212 and (not t212_api_key or not t212_api_secret):
+        raise PortfolioValidationError("Trading 212 API key and secret are required")
 
     crypto_price_provider = _normalize_crypto_price_provider_value(
         user_input.get(CONF_CRYPTO_PRICE_PROVIDER)
@@ -261,6 +302,9 @@ def _normalize_basic_input(user_input: dict[str, Any]) -> dict[str, Any]:
         CONF_PORTFOLIO_NAME: portfolio_name,
         CONF_PROVIDER: provider,
         CONF_API_KEY: api_key,
+        CONF_T212_API_KEY: t212_api_key,
+        CONF_T212_API_SECRET: t212_api_secret,
+        CONF_T212_ENVIRONMENT: t212_environment,
         CONF_CRYPTO_PRICE_PROVIDER: crypto_price_provider,
         CONF_COINGECKO_API_KEY: str(
             user_input.get(CONF_COINGECKO_API_KEY, "")
@@ -428,15 +472,15 @@ class BagwatchOptionsFlow(OptionsFlow):
         """Manage the options."""
         errors: dict[str, str] = {}
 
+        defaults = {**self.config_entry.data, **self.config_entry.options}
         if user_input is not None:
             try:
-                normalized = _normalize_basic_input(user_input)
+                normalized = _normalize_basic_input(user_input, existing=defaults)
             except PortfolioValidationError:
                 errors["base"] = "invalid_configuration"
             else:
                 return self.async_create_entry(title="", data=normalized)
 
-        defaults = {**self.config_entry.data, **self.config_entry.options}
         return self.async_show_form(
             step_id="init",
             data_schema=_basic_schema(defaults),

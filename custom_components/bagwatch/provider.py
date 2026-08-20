@@ -10,9 +10,10 @@ import logging
 import time
 from typing import Any
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import BasicAuth, ClientError, ClientSession
 
 from .models import AssetConfig, MarketQuote, ProviderQuery, major_currency
+from .trading212 import parse_instrument, parse_positions, quotes_for_assets
 
 try:
     import yfinance as yf
@@ -764,3 +765,139 @@ class YahooFinanceClient:
     def _optional_decimal(self, value: Any) -> Decimal | None:
         """Alias for optional decimal parsing."""
         return self._to_decimal(value)
+
+
+class Trading212Client:
+    """Held-position quotes from the Trading 212 public API.
+
+    Trading 212 does not offer a general ticker quote endpoint. This client
+    loads the account's open positions once per refresh and matches them to
+    Bagwatch symbols. Unheld symbols are skipped.
+    """
+
+    _LIVE_BASE_URL = "https://live.trading212.com/api/v0"
+    _DEMO_BASE_URL = "https://demo.trading212.com/api/v0"
+    _INSTRUMENTS_TTL_SECONDS = 3600.0
+    _POSITIONS_TTL_SECONDS = 2.0
+
+    def __init__(
+        self,
+        session: ClientSession,
+        api_key: str,
+        api_secret: str,
+        environment: str = "live",
+    ) -> None:
+        """Initialize the client."""
+        self._session = session
+        self._api_key = api_key.strip()
+        self._api_secret = api_secret.strip()
+        env = (environment or "live").strip().lower()
+        self._base_url = (
+            self._DEMO_BASE_URL if env == "demo" else self._LIVE_BASE_URL
+        )
+        self._instruments_cache: tuple[float, list[dict[str, str]]] | None = None
+        self._positions_cache: tuple[float, Any] | None = None
+
+    async def async_get_quotes(self, assets: list[AssetConfig]) -> dict[str, MarketQuote]:
+        """Return quotes for assets that are currently held on Trading 212."""
+        if not assets:
+            return {}
+        instruments = await self._async_get_instruments()
+        payload = await self._async_get_positions_payload()
+        positions = parse_positions(payload, instruments)
+        quotes = quotes_for_assets(assets, positions)
+        missing = [asset.display_name for asset in assets if asset.key not in quotes]
+        if missing:
+            _LOGGER.warning(
+                "Trading 212 has no open position for: %s",
+                ", ".join(missing),
+            )
+        return quotes
+
+    async def async_validate(self) -> None:
+        """Fail fast when the API key pair is rejected."""
+        await self._async_request("equity/portfolio")
+
+    async def _async_get_instruments(self) -> list[dict[str, str]]:
+        """Return cached instrument metadata used for ticker/currency matching."""
+        now = time.monotonic()
+        if (
+            self._instruments_cache is not None
+            and now - self._instruments_cache[0] < self._INSTRUMENTS_TTL_SECONDS
+        ):
+            return list(self._instruments_cache[1])
+
+        try:
+            payload = await self._async_request("equity/metadata/instruments")
+        except MarketDataError as err:
+            _LOGGER.warning(
+                "Trading 212 instrument metadata unavailable; matching will use position payloads only: %s",
+                err,
+            )
+            return []
+
+        rows: list[Any]
+        if isinstance(payload, list):
+            rows = payload
+        elif isinstance(payload, dict):
+            maybe_rows = payload.get("items") or payload.get("instruments")
+            rows = maybe_rows if isinstance(maybe_rows, list) else []
+        else:
+            rows = []
+
+        instruments: list[dict[str, str]] = []
+        for raw in rows:
+            parsed = parse_instrument(raw)
+            if parsed is not None:
+                instruments.append(parsed)
+        self._instruments_cache = (now, instruments)
+        return list(instruments)
+
+    async def _async_get_positions_payload(self) -> Any:
+        """Return the raw open-positions payload."""
+        now = time.monotonic()
+        if (
+            self._positions_cache is not None
+            and now - self._positions_cache[0] < self._POSITIONS_TTL_SECONDS
+        ):
+            return self._positions_cache[1]
+
+        try:
+            payload = await self._async_request("equity/portfolio")
+        except MarketDataError as err:
+            if "404" not in str(err):
+                raise
+            payload = await self._async_request("equity/positions")
+
+        self._positions_cache = (now, payload)
+        return payload
+
+    async def _async_request(self, endpoint: str) -> Any:
+        """GET a Trading 212 REST endpoint with the configured key pair."""
+        if not self._api_key or not self._api_secret:
+            raise MarketDataError("Trading 212 API key and secret are required")
+
+        try:
+            async with asyncio.timeout(20):
+                async with self._session.get(
+                    f"{self._base_url}/{endpoint}",
+                    auth=BasicAuth(self._api_key, self._api_secret),
+                ) as response:
+                    if response.status == 429:
+                        raise MarketDataError("Trading 212 rate limit")
+                    if response.status in (401, 403):
+                        raise MarketDataError(
+                            "Trading 212 rejected the API credentials"
+                        )
+                    if response.status == 404:
+                        raise MarketDataError(
+                            f"Trading 212 endpoint '{endpoint}' returned 404"
+                        )
+                    response.raise_for_status()
+                    return await response.json()
+        except MarketDataError:
+            raise
+        except (TimeoutError, ClientError, ValueError) as err:
+            raise MarketDataError(
+                f"Request to Trading 212 endpoint '{endpoint}' failed"
+            ) from err
