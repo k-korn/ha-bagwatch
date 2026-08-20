@@ -1,0 +1,267 @@
+"""Tests for Trading 212 held-position quote matching."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+import importlib.util
+from pathlib import Path
+import sys
+
+MODELS_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "custom_components"
+    / "bagwatch"
+    / "models.py"
+)
+T212_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "custom_components"
+    / "bagwatch"
+    / "trading212.py"
+)
+
+MODELS_SPEC = importlib.util.spec_from_file_location("bagwatch_models", MODELS_PATH)
+assert MODELS_SPEC is not None and MODELS_SPEC.loader is not None
+MODELS = importlib.util.module_from_spec(MODELS_SPEC)
+sys.modules[MODELS_SPEC.name] = MODELS
+MODELS_SPEC.loader.exec_module(MODELS)
+
+# trading212.py uses relative imports (from .models). Provide a fake package.
+PACKAGE = type(sys)("bagwatch_t212_pkg")
+PACKAGE.__path__ = [str(T212_PATH.parent)]
+PACKAGE.models = MODELS
+sys.modules["bagwatch_t212_pkg"] = PACKAGE
+sys.modules["bagwatch_t212_pkg.models"] = MODELS
+
+T212_SPEC = importlib.util.spec_from_file_location(
+    "bagwatch_t212_pkg.trading212",
+    T212_PATH,
+)
+assert T212_SPEC is not None and T212_SPEC.loader is not None
+T212 = importlib.util.module_from_spec(T212_SPEC)
+sys.modules[T212_SPEC.name] = T212
+T212_SPEC.loader.exec_module(T212)
+
+AssetConfig = MODELS.AssetConfig
+explicit_trading212_ticker = T212.explicit_trading212_ticker
+match_position = T212.match_position
+parse_instrument = T212.parse_instrument
+parse_positions = T212.parse_positions
+position_to_quote = T212.position_to_quote
+quotes_for_assets = T212.quotes_for_assets
+
+
+def _asset(
+    symbol: str,
+    *,
+    provider_symbol: str | None = None,
+    asset_type: str = "stock",
+) -> AssetConfig:
+    return AssetConfig(
+        symbol=symbol,
+        asset_type=asset_type,
+        name=None,
+        provider_symbol=provider_symbol,
+        exchange=None,
+        country=None,
+    )
+
+
+def _legacy_portfolio() -> list[dict]:
+    return [
+        {
+            "ticker": "AAPL_US_EQ",
+            "quantity": 2,
+            "averagePrice": 150,
+            "currentPrice": 185.5,
+        },
+        {
+            "ticker": "VUSA_LSE_EQ",
+            "quantity": 10,
+            "averagePrice": 80,
+            "currentPrice": 92.4,
+        },
+        {
+            "ticker": "GSKl_EQ",
+            "quantity": 5,
+            "averagePrice": 1400,
+            "currentPrice": 1550,
+        },
+    ]
+
+
+def _instruments() -> list[dict[str, str]]:
+    parsed = [
+        parse_instrument(
+            {
+                "ticker": "AAPL_US_EQ",
+                "name": "Apple Inc",
+                "shortName": "AAPL",
+                "isin": "US0378331005",
+                "currencyCode": "USD",
+                "type": "STOCK",
+            }
+        ),
+        parse_instrument(
+            {
+                "ticker": "VUSA_LSE_EQ",
+                "name": "Vanguard S&P 500",
+                "shortName": "VUSA",
+                "isin": "IE00B3XXRP09",
+                "currencyCode": "GBX",
+                "type": "ETF",
+            }
+        ),
+        parse_instrument(
+            {
+                "ticker": "GSKl_EQ",
+                "name": "GSK",
+                "shortName": "GSK",
+                "isin": "GB00BN7SWP63",
+                "currencyCode": "GBX",
+                "type": "STOCK",
+            }
+        ),
+        parse_instrument(
+            {
+                "ticker": "AAPL_DE_EQ",
+                "name": "Apple Inc (Xetra)",
+                "shortName": "AAPL",
+                "isin": "US0378331005",
+                "currencyCode": "EUR",
+                "type": "STOCK",
+            }
+        ),
+    ]
+    return [item for item in parsed if item is not None]
+
+
+def test_parse_legacy_portfolio_joins_instrument_currency() -> None:
+    """Legacy /equity/portfolio rows should pick up currency from metadata."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    by_ticker = {item.ticker: item for item in positions}
+    assert by_ticker["AAPL_US_EQ"].currency == "USD"
+    assert by_ticker["AAPL_US_EQ"].short_name == "AAPL"
+    assert by_ticker["VUSA_LSE_EQ"].current_price == Decimal("92.4")
+    assert by_ticker["GSKl_EQ"].short_name == "GSK"
+
+
+def test_parse_nested_positions_payload() -> None:
+    """Newer /equity/positions rows nest instrument metadata."""
+    payload = [
+        {
+            "instrument": {
+                "ticker": "NVDA_US_EQ",
+                "name": "NVIDIA",
+                "isin": "US67066G1040",
+                "currency": "USD",
+            },
+            "quantity": 1,
+            "currentPrice": 120.25,
+        }
+    ]
+    positions = parse_positions(payload)
+    assert len(positions) == 1
+    assert positions[0].ticker == "NVDA_US_EQ"
+    assert positions[0].currency == "USD"
+    assert positions[0].current_price == Decimal("120.25")
+
+
+def test_match_unique_short_name() -> None:
+    """AAPL.US should resolve to the held AAPL_US_EQ position."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    matched = match_position(_asset("AAPL.US"), positions)
+    assert matched is not None
+    assert matched.ticker == "AAPL_US_EQ"
+
+
+def test_match_bare_symbol() -> None:
+    """A unique short name without a suffix should still match."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    matched = match_position(_asset("VUSA"), positions)
+    assert matched is not None
+    assert matched.ticker == "VUSA_LSE_EQ"
+
+
+def test_match_london_lowercase_l_ticker() -> None:
+    """GSK.L should match T212's GSKl_EQ listing ticker."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    matched = match_position(_asset("GSK.L"), positions)
+    assert matched is not None
+    assert matched.ticker == "GSKl_EQ"
+
+
+def test_match_explicit_provider_symbol() -> None:
+    """t212: tickers win even when the user-facing symbol is ambiguous."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    matched = match_position(
+        _asset("AAPL", provider_symbol="t212:AAPL_US_EQ"),
+        positions,
+    )
+    assert matched is not None
+    assert matched.ticker == "AAPL_US_EQ"
+
+
+def test_unheld_symbol_does_not_match() -> None:
+    """Symbols that are not in the T212 book must not invent a quote."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    assert match_position(_asset("MSFT.US"), positions) is None
+
+
+def test_inferred_lse_currency_without_instruments() -> None:
+    """LSE tickers should still become GBX/GBP when metadata is missing."""
+    positions = parse_positions(
+        [{"ticker": "VUSA_LSE_EQ", "quantity": 1, "currentPrice": 9240}]
+    )
+    assert positions[0].currency == "GBX"
+    quote = position_to_quote(positions[0])
+    assert quote.currency == "GBP"
+    assert quote.price == Decimal("92.40")
+
+
+def test_suffix_disambiguates_dual_listing() -> None:
+    """AAPL.US vs AAPL.DE should pick the matching held listing."""
+    instruments = _instruments()
+    payload = _legacy_portfolio() + [
+        {
+            "ticker": "AAPL_DE_EQ",
+            "quantity": 1,
+            "currentPrice": 170,
+        }
+    ]
+    positions = parse_positions(payload, instruments)
+    us = match_position(_asset("AAPL.US"), positions)
+    de = match_position(_asset("AAPL.DE"), positions)
+    assert us is not None and us.ticker == "AAPL_US_EQ"
+    assert de is not None and de.ticker == "AAPL_DE_EQ"
+
+
+def test_gbx_quote_converts_to_pounds() -> None:
+    """LSE pence quotes should become GBP pounds, matching Yahoo/Twelve Data."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    vusa = match_position(_asset("VUSA.L"), positions)
+    assert vusa is not None
+    quote = position_to_quote(vusa)
+    assert quote.currency == "GBP"
+    assert quote.price == Decimal("0.924")
+    assert quote.exchange == "Trading 212"
+
+
+def test_quotes_for_assets_skips_unheld() -> None:
+    """Batch matching should only price currently held names."""
+    positions = parse_positions(_legacy_portfolio(), _instruments())
+    quotes = quotes_for_assets(
+        [_asset("AAPL.US"), _asset("MSFT.US"), _asset("GSK.L")],
+        positions,
+    )
+    assert set(quotes) == {"AAPL.US", "GSK.L"}
+    assert quotes["AAPL.US"].price == Decimal("185.5")
+
+
+def test_explicit_ticker_helper() -> None:
+    """Provider-symbol prefixes and raw T212 tickers should parse."""
+    assert explicit_trading212_ticker("t212:AAPL_US_EQ") == "AAPL_US_EQ"
+    assert explicit_trading212_ticker("trading212:VUSA_LSE_EQ") == "VUSA_LSE_EQ"
+    assert explicit_trading212_ticker("AAPL_US_EQ") == "AAPL_US_EQ"
+    assert explicit_trading212_ticker("yf:AAPL") is None
+    assert explicit_trading212_ticker("AAPL") is None
