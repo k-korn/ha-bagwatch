@@ -5,15 +5,15 @@
     "@SmolinskiP"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/SmolinskiP/ha-bagwatch",
+  "documentation": "https://github.com/k-korn/ha-bagwatch",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/SmolinskiP/ha-bagwatch/issues",
+  "issue_tracker": "https://github.com/k-korn/ha-bagwatch/issues",
   "loggers": [
     "custom_components.bagwatch"
   ],
   "requirements": [
     "yfinance==1.2.0"
   ],
-  "version": "0.6.5"
+  "version": "0.6.6"
 }

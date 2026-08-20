@@ -1,0 +1,331 @@
+"""Trading 212 held-position quote matching.
+
+Trading 212's public API does not expose a general market-data quote endpoint.
+Live prices are only available for instruments the account currently holds
+(via /equity/portfolio or /equity/positions). This module turns those
+payloads into Bagwatch quotes and matches them to user-facing symbols.
+
+No Home Assistant or network imports on purpose so the matching logic can
+be unit-tested outside of HA.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from .models import AssetConfig, MarketQuote, major_currency
+
+
+T212_PROVIDER_PREFIXES = ("t212:", "trading212:")
+
+# Bagwatch-style suffix (AAPL.US, VOD.L, PKN.PL) -> fragments that appear in
+# Trading 212 tickers such as AAPL_US_EQ, VUSA_LSE_EQ, PKN_PL_EQ.
+_SUFFIX_HINTS: dict[str, tuple[str, ...]] = {
+    "US": ("_US_", "_US_EQ"),
+    "UK": ("_LSE_", "_LON_", "L_EQ"),
+    "L": ("_LSE_", "_LON_", "L_EQ"),
+    "PL": ("_PL_", "_WAR_", "_WSE_", "_WA_"),
+    "DE": ("_DE_", "_GER_", "_FRA_", "_XET_"),
+    "NL": ("_NL_", "_AMS_", "_NA_"),
+    "FR": ("_FR_", "_PAR_", "_PA_"),
+}
+
+
+@dataclass(slots=True, frozen=True)
+class Trading212Position:
+    """Normalized open position from Trading 212."""
+
+    ticker: str
+    current_price: Decimal
+    currency: str | None
+    name: str | None = None
+    short_name: str | None = None
+    isin: str | None = None
+    instrument_type: str | None = None
+
+
+def explicit_trading212_ticker(provider_symbol: str | None) -> str | None:
+    """Extract an explicit Trading 212 ticker from provider_symbol."""
+    if not provider_symbol:
+        return None
+    cleaned = provider_symbol.strip()
+    lowered = cleaned.lower()
+    for prefix in T212_PROVIDER_PREFIXES:
+        if lowered.startswith(prefix):
+            ticker = cleaned[len(prefix) :].strip()
+            return ticker or None
+    # A raw T212 ticker pasted as provider_symbol (AAPL_US_EQ, GSKl_EQ).
+    if "_" in cleaned and cleaned.upper().endswith(("_EQ", "_ETF", "_CRYPTO")):
+        return cleaned
+    return None
+
+
+def parse_instrument(raw: Any) -> dict[str, str] | None:
+    """Normalize one instruments-metadata row."""
+    if not isinstance(raw, dict):
+        return None
+    ticker = _text(raw.get("ticker"))
+    if not ticker:
+        return None
+    return {
+        "ticker": ticker,
+        "name": _text(raw.get("name")) or "",
+        "short_name": _text(raw.get("shortName") or raw.get("short_name")) or "",
+        "isin": _text(raw.get("isin")) or "",
+        "currency": _text(raw.get("currencyCode") or raw.get("currency")) or "",
+        "type": _text(raw.get("type") or raw.get("instrumentType")) or "",
+    }
+
+
+def parse_position(
+    raw: Any,
+    instruments_by_ticker: dict[str, dict[str, str]] | None = None,
+) -> Trading212Position | None:
+    """Normalize a portfolio/positions payload item."""
+    if not isinstance(raw, dict):
+        return None
+
+    nested = raw.get("instrument") if isinstance(raw.get("instrument"), dict) else {}
+    ticker = _text(raw.get("ticker") or nested.get("ticker"))
+    if not ticker:
+        return None
+
+    lookup = instruments_by_ticker or {}
+    meta = lookup.get(ticker.upper(), {})
+    current_price = _decimal(
+        raw.get("currentPrice")
+        or raw.get("current_price")
+        or nested.get("currentPrice")
+    )
+    if current_price is None or current_price < 0:
+        return None
+
+    currency = (
+        _text(nested.get("currency") or nested.get("currencyCode"))
+        or _text(raw.get("currency") or raw.get("currencyCode"))
+        or _text(meta.get("currency"))
+        or _inferred_currency(ticker)
+    )
+    name = _text(nested.get("name") or raw.get("name") or meta.get("name"))
+    short_name = _text(
+        nested.get("shortName")
+        or nested.get("short_name")
+        or raw.get("shortName")
+        or meta.get("short_name")
+    )
+    isin = _text(nested.get("isin") or raw.get("isin") or meta.get("isin"))
+    instrument_type = _text(
+        nested.get("type") or raw.get("type") or meta.get("type")
+    )
+
+    return Trading212Position(
+        ticker=ticker,
+        current_price=current_price,
+        currency=currency,
+        name=name,
+        short_name=short_name,
+        isin=isin,
+        instrument_type=instrument_type,
+    )
+
+
+def parse_positions(
+    payload: Any,
+    instruments: list[dict[str, str]] | None = None,
+) -> list[Trading212Position]:
+    """Parse a Trading 212 portfolio/positions response into positions."""
+    rows = _as_list(payload)
+    instruments_by_ticker = {
+        item["ticker"].upper(): item for item in (instruments or []) if item.get("ticker")
+    }
+    positions: list[Trading212Position] = []
+    seen: set[str] = set()
+    for raw in rows:
+        position = parse_position(raw, instruments_by_ticker)
+        if position is None:
+            continue
+        key = position.ticker.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        positions.append(position)
+    return positions
+
+
+def match_position(
+    asset: AssetConfig,
+    positions: list[Trading212Position],
+) -> Trading212Position | None:
+    """Match a Bagwatch asset to a held Trading 212 position."""
+    if not positions:
+        return None
+
+    by_ticker = {position.ticker.upper(): position for position in positions}
+
+    explicit = explicit_trading212_ticker(asset.provider_symbol)
+    if explicit:
+        return by_ticker.get(explicit.upper())
+
+    symbol = asset.symbol.strip()
+    if not symbol:
+        return None
+
+    direct = by_ticker.get(symbol.upper())
+    if direct is not None:
+        return direct
+
+    core, suffix = _split_symbol(symbol)
+    candidates = [
+        position
+        for position in positions
+        if _same_short_name(position, core)
+    ]
+    if not candidates:
+        # Last resort: ticker startswith CORE_ (AAPL_US_EQ for symbol AAPL).
+        candidates = [
+            position
+            for position in positions
+            if position.ticker.upper().startswith(f"{core.upper()}_")
+        ]
+
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    if suffix:
+        hinted = [
+            position
+            for position in candidates
+            if _ticker_matches_suffix(position.ticker, suffix)
+        ]
+        if len(hinted) == 1:
+            return hinted[0]
+        if hinted:
+            return hinted[0]
+
+    return None
+
+
+def position_to_quote(position: Trading212Position) -> MarketQuote:
+    """Convert a held position into a Bagwatch market quote."""
+    currency, minor_unit_scale = major_currency(position.currency or "USD")
+    price = position.current_price
+    if minor_unit_scale != 1:
+        price = price / minor_unit_scale
+    return MarketQuote(
+        symbol=position.ticker,
+        price=price,
+        currency=currency,
+        exchange="Trading 212",
+        asset_type=position.instrument_type,
+        as_of=None,
+    )
+
+
+def quotes_for_assets(
+    assets: list[AssetConfig],
+    positions: list[Trading212Position],
+) -> dict[str, MarketQuote]:
+    """Return quotes for assets that match a currently held T212 position."""
+    quotes: dict[str, MarketQuote] = {}
+    for asset in assets:
+        position = match_position(asset, positions)
+        if position is None:
+            continue
+        quotes[asset.key] = position_to_quote(position)
+    return quotes
+
+
+def _split_symbol(symbol: str) -> tuple[str, str | None]:
+    """Split AAPL.US / VOD.L into (AAPL, US). Leave T212 tickers intact."""
+    cleaned = symbol.strip()
+    if "_" in cleaned:
+        return cleaned, None
+    if "." not in cleaned:
+        return cleaned, None
+    core, suffix = cleaned.rsplit(".", 1)
+    core = core.strip()
+    suffix = suffix.strip().upper()
+    if not core or not suffix or len(suffix) > 4:
+        return cleaned, None
+    return core, suffix
+
+
+def _same_short_name(position: Trading212Position, symbol_core: str) -> bool:
+    """True when the held instrument's short name equals the user symbol core."""
+    core = symbol_core.strip().upper()
+    if not core:
+        return False
+    if position.short_name and position.short_name.strip().upper() == core:
+        return True
+    ticker = position.ticker.upper()
+    if ticker == core or ticker.startswith(f"{core}_"):
+        return True
+    # London tickers like GSKl_EQ / BPl_EQ encode the listing with a trailing l.
+    if ticker.startswith(f"{core}L_"):
+        return True
+    return False
+
+
+def _ticker_matches_suffix(ticker: str, suffix: str) -> bool:
+    """True when a T212 ticker looks like it belongs to the given exchange suffix."""
+    upper = ticker.upper()
+    for fragment in _SUFFIX_HINTS.get(suffix.upper(), (f"_{suffix.upper()}_",)):
+        if fragment.upper() in upper:
+            return True
+    return False
+
+
+def _inferred_currency(ticker: str) -> str | None:
+    """Best-effort listing currency when instrument metadata is missing."""
+    upper = ticker.upper()
+    if "_US_" in upper:
+        return "USD"
+    if "_LSE_" in upper or upper.endswith("L_EQ"):
+        return "GBX"
+    if "_PL_" in upper or "_WAR_" in upper or "_WSE_" in upper:
+        return "PLN"
+    if "_DE_" in upper or "_GER_" in upper or "_FRA_" in upper:
+        return "EUR"
+    if "_NL_" in upper or "_AMS_" in upper:
+        return "EUR"
+    if "_FR_" in upper or "_PAR_" in upper:
+        return "EUR"
+    if upper.endswith("_CRYPTO"):
+        return "USD"
+    return None
+
+
+def _as_list(payload: Any) -> list[Any]:
+    """Unwrap list-or-object Trading 212 responses."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("items", "positions", "data", "results"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+        if payload.get("ticker") or payload.get("instrument"):
+            return [payload]
+    return []
+
+
+def _text(value: Any) -> str | None:
+    """Normalize optional string fields."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _decimal(value: Any) -> Decimal | None:
+    """Parse optional numerics."""
+    if value in (None, ""):
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError):
+        return None

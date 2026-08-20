@@ -29,6 +29,7 @@ from .const import (
     LEGACY_CRYPTO_PROVIDER_TWELVE_ONLY,
     PROVIDER_TWELVE_DATA,
     PROVIDER_YAHOO_FINANCE,
+    PROVIDER_TRADING212,
 )
 from .models import (
     AssetConfig,
@@ -49,6 +50,7 @@ from .models import (
 from .provider import (
     CoinGeckoClient,
     MarketDataError,
+    Trading212Client,
     TwelveDataClient,
     YahooFinanceClient,
 )
@@ -96,12 +98,14 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
         twelve_data_client: TwelveDataClient,
         coingecko_client: CoinGeckoClient,
         yahoo_finance_client: YahooFinanceClient,
+        trading212_client: Trading212Client,
     ) -> None:
         """Initialize the coordinator."""
         self.config_entry = entry
         self._twelve_data_client = twelve_data_client
         self._coingecko_client = coingecko_client
         self._yahoo_finance_client = yahoo_finance_client
+        self._trading212_client = trading212_client
         self._portfolio_name = str(
             self._entry_value(CONF_PORTFOLIO_NAME, DEFAULT_PORTFOLIO_NAME)
         ).strip()
@@ -345,20 +349,24 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
         if not assets:
             return {}
 
+        results: list[Any]
         if self._provider == PROVIDER_TWELVE_DATA:
             tasks = [
                 self._twelve_data_client.async_get_quote(asset.to_provider_query())
                 for asset in assets
             ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
         elif self._provider == PROVIDER_YAHOO_FINANCE:
             tasks = [
                 self._yahoo_finance_client.async_get_quote(asset)
                 for asset in assets
             ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        elif self._provider == PROVIDER_TRADING212:
+            results = await self._async_fetch_trading212_results(assets)
         else:
             raise MarketDataError(f"Unsupported provider configured: {self._provider}")
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
         previous_quotes = self._previous_quotes()
         quotes: dict[str, MarketQuote] = {}
         for asset, result in zip(assets, results, strict=True):
@@ -382,6 +390,31 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
             quotes[asset.key] = result
 
         return quotes
+
+    async def _async_fetch_trading212_results(
+        self,
+        assets: list[AssetConfig],
+    ) -> list[MarketQuote | MarketDataError]:
+        """Return one Trading 212 quote or error per asset, in asset order.
+
+        Trading 212 loads every open position in a single request, so one failed
+        request fails every asset. Before the first successful refresh the error
+        is raised, so setup retries. After that each asset falls back to its last
+        known quote, the same as a per-asset failure on the other providers.
+        """
+        try:
+            held_quotes = await self._trading212_client.async_get_quotes(assets)
+        except MarketDataError as err:
+            if self.data is None:
+                raise
+            return [err for _ in assets]
+
+        return [
+            held_quotes[asset.key]
+            if asset.key in held_quotes
+            else MarketDataError("no open Trading 212 position matches this asset")
+            for asset in assets
+        ]
 
     async def _async_fetch_quotes_for_holdings(
         self,
@@ -490,7 +523,7 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
                 source_currency,
                 target_currency,
             )
-        if self._provider == PROVIDER_YAHOO_FINANCE:
+        if self._provider in (PROVIDER_YAHOO_FINANCE, PROVIDER_TRADING212):
             return await self._yahoo_finance_client.async_get_exchange_rate(
                 source_currency,
                 target_currency,
