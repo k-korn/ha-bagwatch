@@ -71,7 +71,7 @@ Each tracked asset also gets its own entities, including:
 - daily value change (whole position)
 - daily change percentage
 - transactions count
-- market state (Yahoo Finance: pre-market, regular, after-hours, closed)
+- market state (Yahoo Finance: pre-market, regular, after-hours, closed; also with Trading 212, read from Yahoo)
 - delete position action
 
 This makes it easy to build anything from a simple summary card to a full-screen finance dashboard.

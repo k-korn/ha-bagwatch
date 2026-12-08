@@ -250,7 +250,7 @@ def position_to_quote(position: Trading212Position) -> MarketQuote:
 
 
 def add_day_stats(quote: MarketQuote, reference: MarketQuote) -> MarketQuote | None:
-    """Copy the previous close and day stats from another provider's quote.
+    """Copy the previous close, day stats and market state from another quote.
 
     Trading 212 positions carry only the current price, so the daily change
     needs another provider's previous close. The price stays Trading 212's.
@@ -273,6 +273,7 @@ def add_day_stats(quote: MarketQuote, reference: MarketQuote) -> MarketQuote | N
         volume=reference.volume,
         market_cap=reference.market_cap,
         dividend_yield=reference.dividend_yield,
+        market_state=reference.market_state,
     )
 
 
