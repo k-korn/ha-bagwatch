@@ -43,6 +43,7 @@ sys.modules[T212_SPEC.name] = T212
 T212_SPEC.loader.exec_module(T212)
 
 AssetConfig = MODELS.AssetConfig
+add_day_stats = T212.add_day_stats
 explicit_trading212_ticker = T212.explicit_trading212_ticker
 match_position = T212.match_position
 parse_instrument = T212.parse_instrument
@@ -354,3 +355,49 @@ def test_non_finite_price_is_skipped() -> None:
         {"ticker": "NVDA_US_EQ", "currentPrice": 120},
     ]
     assert [position.ticker for position in parse_positions(payload)] == ["NVDA_US_EQ"]
+
+
+def _quote(price: str, currency: str = "USD", previous_close: str | None = None):
+    return MODELS.MarketQuote(
+        symbol="X",
+        price=Decimal(price),
+        currency=currency,
+        exchange="Yahoo",
+        previous_close=Decimal(previous_close) if previous_close is not None else None,
+        volume=1000,
+        market_cap=Decimal("5e9"),
+        dividend_yield=Decimal("1.5"),
+    )
+
+
+def test_day_stats_keep_trading212_price() -> None:
+    """A matching reference adds the previous close and day stats only."""
+    held = position_to_quote(_held("TSLA_US_EQ")[0])
+    merged = add_day_stats(held, _quote("11", previous_close="9.5"))
+    assert merged is not None
+    assert merged.price == held.price and merged.exchange == "Trading 212"
+    assert merged.previous_close == Decimal("9.5")
+    assert merged.volume == 1000
+    assert merged.market_cap == Decimal("5e9")
+    assert merged.dividend_yield == Decimal("1.5")
+
+
+def test_day_stats_need_the_same_currency() -> None:
+    """A reference in another currency is another listing (VOD ADR vs VODl)."""
+    held = position_to_quote(_held("TSLA_US_EQ")[0])
+    assert add_day_stats(held, _quote("10", "EUR", previous_close="10")) is None
+
+
+def test_day_stats_reject_implausible_previous_close() -> None:
+    """A close 100 times off (pence against pounds) must not become a daily change."""
+    held = position_to_quote(_held("TSLA_US_EQ")[0])
+    assert add_day_stats(held, _quote("1000", previous_close="1000")) is None
+    assert add_day_stats(held, _quote("0.1", previous_close="0.1")) is None
+    assert add_day_stats(held, _quote("10", previous_close="0")) is None
+
+
+def test_day_stats_without_previous_close() -> None:
+    """Missing previous close still copies the other day stats."""
+    held = position_to_quote(_held("TSLA_US_EQ")[0])
+    merged = add_day_stats(held, _quote("10"))
+    assert merged is not None and merged.previous_close is None and merged.volume == 1000

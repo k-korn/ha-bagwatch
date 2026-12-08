@@ -11,7 +11,7 @@ be unit-tested outside of HA.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -19,6 +19,12 @@ from .models import AssetConfig, MarketQuote, major_currency
 
 
 T212_PROVIDER_PREFIXES = ("t212:", "trading212:")
+
+# A reference previous close is trusted only within this range of the Trading
+# 212 price. Outside it the two quotes are not the same listing or unit (pence
+# against pounds, say), and a daily change worked out from them would be wrong.
+_DAY_STATS_MIN_RATIO = Decimal("0.2")
+_DAY_STATS_MAX_RATIO = Decimal("5")
 
 # Bagwatch/Yahoo-style exchange suffix (AAPL.US, VOD.L, PKN.WA) -> fragments
 # that appear in Trading 212 tickers such as AAPL_US_EQ or PKN_PL_EQ. A dotted
@@ -225,6 +231,33 @@ def position_to_quote(position: Trading212Position) -> MarketQuote:
         exchange="Trading 212",
         asset_type=position.instrument_type,
         as_of=None,
+    )
+
+
+def add_day_stats(quote: MarketQuote, reference: MarketQuote) -> MarketQuote | None:
+    """Copy the previous close and day stats from another provider's quote.
+
+    Trading 212 positions carry only the current price, so the daily change
+    needs another provider's previous close. The price stays Trading 212's.
+    Returns None when the reference quote is in another currency, or its
+    previous close is implausibly far from the price: then it describes a
+    different listing or unit and must not be mixed in.
+    """
+    if reference.currency.upper() != quote.currency.upper():
+        return None
+    previous_close = reference.previous_close
+    if previous_close is not None:
+        if previous_close <= 0:
+            return None
+        ratio = quote.price / previous_close
+        if not _DAY_STATS_MIN_RATIO <= ratio <= _DAY_STATS_MAX_RATIO:
+            return None
+    return replace(
+        quote,
+        previous_close=previous_close,
+        volume=reference.volume,
+        market_cap=reference.market_cap,
+        dividend_yield=reference.dividend_yield,
     )
 
 
