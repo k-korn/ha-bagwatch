@@ -42,6 +42,21 @@ _SUFFIX_HINTS: dict[str, tuple[str, ...]] = {
     "PA": ("_FR_", "_PAR_", "_PA_"),
 }
 
+# Yahoo Finance suffixes of other European exchanges. Trading 212's ticker
+# format for them is not documented, so they only separate the exchange from
+# the symbol (ENI.MI -> ENI) and cannot pick between two held listings.
+# Prague (.PR) is left out because .PR also marks preferred shares.
+_EUROPEAN_EXCHANGE_SUFFIXES = frozenset(
+    {
+        "F", "BE", "DU", "HM", "HA", "MU", "SG",  # German regional exchanges
+        "BR", "LS", "IR", "MI", "MC", "VI",  # Brussels, Lisbon, Dublin, Milan, Madrid, Vienna
+        "ST", "CO", "HE", "OL", "IC",  # Stockholm, Copenhagen, Helsinki, Oslo, Iceland
+        "AT", "BD", "TL", "RG", "VS",  # Athens, Budapest, Tallinn, Riga, Vilnius
+        "SW",  # SIX Swiss Exchange
+    }
+)
+_EXCHANGE_SUFFIXES = frozenset(_SUFFIX_HINTS) | _EUROPEAN_EXCHANGE_SUFFIXES
+
 # Trading 212 writes symbols in capitals and marks London listings with a
 # lowercase "l" after the symbol (GSKl_EQ, VUSAl_EQ). That is the only
 # exchange letter known for sure; other lowercase letters are still stripped
@@ -276,7 +291,7 @@ def quotes_for_assets(
 
 
 def _split_symbol(symbol: str) -> tuple[str, str | None]:
-    """Split AAPL.US / VOD.L into (AAPL, US). Leave T212 tickers and BRK.B intact."""
+    """Split AAPL.US / ENI.MI into (AAPL, US). Leave T212 tickers and BRK.B intact."""
     cleaned = symbol.strip()
     if "_" in cleaned:
         return cleaned, None
@@ -285,7 +300,7 @@ def _split_symbol(symbol: str) -> tuple[str, str | None]:
     core, suffix = cleaned.rsplit(".", 1)
     core = core.strip()
     suffix = suffix.strip().upper()
-    if not core or suffix not in _SUFFIX_HINTS:
+    if not core or suffix not in _EXCHANGE_SUFFIXES:
         return cleaned, None
     return core, suffix
 
@@ -307,14 +322,20 @@ def _same_symbol(position: Trading212Position, symbol_core: str) -> bool:
 
     Matches the instrument short name, or the symbol part of the ticker. A US
     ticker such as CL_US_EQ (Colgate) must never match the symbol C (Citi).
+    Separators are ignored, so NOVO-B, NOVO B and NOVOB are the same symbol.
     """
-    core = symbol_core.strip().upper()
+    core = _symbol_key(symbol_core)
     if not core:
         return False
-    if position.short_name and position.short_name.strip().upper() == core:
+    if position.short_name and _symbol_key(position.short_name) == core:
         return True
     ticker_symbol, _ = _ticker_parts(position.ticker)
-    return ticker_symbol == core
+    return _symbol_key(ticker_symbol) == core
+
+
+def _symbol_key(value: str) -> str:
+    """Capital letters and digits only, for comparing symbols."""
+    return "".join(char for char in value.upper() if char.isalnum())
 
 
 def _ticker_matches_suffix(ticker: str, suffix: str) -> bool:

@@ -401,3 +401,35 @@ def test_day_stats_without_previous_close() -> None:
     held = position_to_quote(_held("TSLA_US_EQ")[0])
     merged = add_day_stats(held, _quote("10"))
     assert merged is not None and merged.previous_close is None and merged.volume == 1000
+
+
+def test_european_exchange_suffixes_are_split() -> None:
+    """Yahoo suffixes of other European exchanges still find the held listing."""
+    for symbol, ticker in (
+        ("ENI.MI", "ENIm_EQ"),
+        ("ITX.MC", "ITXe_EQ"),
+        ("NESN.SW", "NESNs_EQ"),
+        ("NOKIA.HE", "NOKIAh_EQ"),
+    ):
+        matched = match_position(_asset(symbol), _held(ticker))
+        assert matched is not None and matched.ticker == ticker, symbol
+
+
+def test_symbol_separators_are_ignored() -> None:
+    """NOVO-B matches a ticker or short name written NOVOB or NOVO B."""
+    assert match_position(_asset("NOVO-B.CO"), _held("NOVOBc_EQ")).ticker == "NOVOBc_EQ"
+    positions = parse_positions(
+        [{"ticker": "NOVO_B_CO_EQ", "currentPrice": 700}],
+        [parse_instrument({"ticker": "NOVO_B_CO_EQ", "shortName": "NOVO B"})],
+    )
+    assert match_position(_asset("NOVO-B.CO"), positions).ticker == "NOVO_B_CO_EQ"
+
+
+def test_european_suffix_cannot_pick_between_listings() -> None:
+    """With an undocumented exchange letter, two held listings stay ambiguous."""
+    assert match_position(_asset("ENI.MI"), _held("ENIm_EQ", "ENI_US_EQ")) is None
+
+
+def test_preferred_share_suffix_is_not_an_exchange() -> None:
+    """BAC.PR is a preferred share, not the common stock on an exchange PR."""
+    assert match_position(_asset("BAC.PR"), _held("BAC_US_EQ")) is None
