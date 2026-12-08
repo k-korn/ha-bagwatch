@@ -796,18 +796,34 @@ class YahooFinanceClient:
         return self._to_decimal(value)
 
 
+class Trading212AuthError(MarketDataError):
+    """Trading 212 rejected the key pair, or the key lacks a permission."""
+
+
+class Trading212RateLimitError(MarketDataError):
+    """Trading 212 answered 429 for the account's per-endpoint rate limit."""
+
+
 class Trading212Client:
     """Held-position quotes from the Trading 212 public API.
 
     Trading 212 does not offer a general ticker quote endpoint. This client
     loads the account's open positions once per refresh and matches them to
-    Bagwatch symbols. Unheld symbols are skipped.
+    Bagwatch symbols. Unheld symbols get no quote here; the coordinator prices
+    them from Yahoo Finance instead.
     """
 
     _LIVE_BASE_URL = "https://live.trading212.com/api/v0"
     _DEMO_BASE_URL = "https://demo.trading212.com/api/v0"
     _INSTRUMENTS_TTL_SECONDS = 3600.0
     _POSITIONS_TTL_SECONDS = 2.0
+    # /equity/positions allows 1 request per second per account. One retry
+    # after this pause covers a refresh that lands right after another call,
+    # such as the credential check made when the settings are saved.
+    _RATE_LIMIT_RETRY_SECONDS = 1.5
+    # Documented positions endpoint first; /equity/portfolio is the older,
+    # undocumented one, kept as a fallback for accounts where it still answers.
+    _POSITIONS_ENDPOINTS = ("equity/positions", "equity/portfolio")
 
     def __init__(
         self,
@@ -837,8 +853,8 @@ class Trading212Client:
         return quotes_for_assets(assets, positions)
 
     async def async_validate(self) -> None:
-        """Fail fast when the API key pair is rejected."""
-        await self._async_request("equity/portfolio")
+        """Fail fast when the key pair is rejected or cannot read positions."""
+        await self._async_get_positions_payload()
 
     async def _async_get_instruments(self) -> list[dict[str, str]]:
         """Return cached instrument metadata used for ticker/currency matching."""
@@ -851,6 +867,17 @@ class Trading212Client:
 
         try:
             payload = await self._async_request("equity/metadata/instruments")
+        except Trading212AuthError as err:
+            # Usually the key lacks the "metadata" permission. That will not fix
+            # itself, so remember it for the cache period instead of asking again
+            # (and logging again) on every refresh.
+            _LOGGER.warning(
+                "Trading 212 instrument metadata unavailable, so matching uses "
+                "tickers only. Give the API key the metadata permission: %s",
+                err,
+            )
+            self._instruments_cache = (now, [])
+            return []
         except MarketDataError as err:
             _LOGGER.warning(
                 "Trading 212 instrument metadata unavailable; matching will use position payloads only: %s",
@@ -885,19 +912,29 @@ class Trading212Client:
             return self._positions_cache[1]
 
         try:
-            payload = await self._async_request("equity/portfolio")
-        except MarketDataError as err:
-            if "404" not in str(err):
-                raise
-            payload = await self._async_request("equity/positions")
+            payload = await self._async_request_positions()
+        except Trading212RateLimitError:
+            await asyncio.sleep(self._RATE_LIMIT_RETRY_SECONDS)
+            payload = await self._async_request_positions()
 
-        self._positions_cache = (now, payload)
+        self._positions_cache = (time.monotonic(), payload)
         return payload
+
+    async def _async_request_positions(self) -> Any:
+        """GET the first positions endpoint that exists on this account."""
+        last_endpoint = self._POSITIONS_ENDPOINTS[-1]
+        for endpoint in self._POSITIONS_ENDPOINTS:
+            try:
+                return await self._async_request(endpoint)
+            except MarketDataError as err:
+                if endpoint == last_endpoint or "404" not in str(err):
+                    raise
+        raise MarketDataError("No Trading 212 positions endpoint answered")
 
     async def _async_request(self, endpoint: str) -> Any:
         """GET a Trading 212 REST endpoint with the configured key pair."""
         if not self._api_key or not self._api_secret:
-            raise MarketDataError("Trading 212 API key and secret are required")
+            raise Trading212AuthError("Trading 212 API key and secret are required")
 
         try:
             async with asyncio.timeout(20):
@@ -906,10 +943,18 @@ class Trading212Client:
                     auth=BasicAuth(self._api_key, self._api_secret),
                 ) as response:
                     if response.status == 429:
-                        raise MarketDataError("Trading 212 rate limit")
-                    if response.status in (401, 403):
-                        raise MarketDataError(
-                            "Trading 212 rejected the API credentials"
+                        raise Trading212RateLimitError(
+                            f"Trading 212 rate limit on endpoint '{endpoint}'"
+                        )
+                    if response.status == 401:
+                        raise Trading212AuthError(
+                            "Trading 212 rejected the API key and secret"
+                        )
+                    if response.status == 403:
+                        detail = (await response.text()).strip()[:200]
+                        raise Trading212AuthError(
+                            f"Trading 212 API key lacks a permission for '{endpoint}'"
+                            + (f": {detail}" if detail else "")
                         )
                     if response.status == 404:
                         raise MarketDataError(

@@ -1,6 +1,6 @@
 # Bagwatch for Home Assistant
 
-This is a **fork** of [SmolinskiP/ha-bagwatch](https://github.com/SmolinskiP/ha-bagwatch) that adds **Trading 212 as a price source for stocks you already hold** there. It does **not** import your T212 portfolio, quantities, or trades. You still enter buy/sell transactions in Bagwatch; T212 is only used for live prices of matching open positions.
+This is a **fork** of [SmolinskiP/ha-bagwatch](https://github.com/SmolinskiP/ha-bagwatch) that adds **Trading 212 as a price source for stocks you already hold** there. It does **not** import your T212 portfolio, quantities, or trades. You still enter buy/sell transactions in Bagwatch; T212 is only used for live prices of matching open positions, and everything else is priced from Yahoo Finance.
 
 The upstream project is unchanged. Do not open this as a drop-in replacement unless you want the Trading 212 provider.
 
@@ -93,7 +93,8 @@ Before you start, you need:
 
 - a working Home Assistant instance
 - access to HACS or your Home Assistant `config` directory
-- optionally, a Trading 212 API key **and** secret (Settings → API (Beta) in the T212 app; grant at least portfolio / account data, read-only)
+- optionally, a Twelve Data API key
+- optionally, a Trading 212 API key **and** secret (Settings → API (Beta) in the T212 app). Give it the read-only **Portfolio** permission, which reads open positions, and the **Metadata** permission, which reads instrument names and currencies used for symbol matching
 - optionally, a CoinGecko API key for crypto
 
 By default, Bagwatch starts with:
@@ -109,7 +110,7 @@ Bagwatch currently supports three primary provider modes:
 - **Twelve Data** for stocks, ETFs, crypto, and FX with an API key
 - **Trading 212** for live prices of stocks and ETFs you currently hold in that account (FX still uses Yahoo Finance)
 
-Trading 212 cannot quote a ticker you do not hold. Unmatched Bagwatch symbols are skipped until they appear as an open T212 position, or until you set an exact provider symbol such as `t212:AAPL_US_EQ`.
+Trading 212 cannot quote a ticker you do not hold. Any Bagwatch asset without a matching open T212 position is priced from Yahoo Finance instead. That covers positions you have fully sold (so their realized gain stays in the totals), assets held at another broker, and crypto. A `t212:` provider symbol only picks which held T212 listing to use; it is ignored for the Yahoo Finance fallback.
 
 For crypto, you can either:
 
@@ -161,7 +162,7 @@ config/
 1. Add the `Bagwatch` integration from `Settings > Devices & services`.
 2. Choose the primary market data provider.
 3. Leave the Twelve Data API key empty if you keep the default Yahoo Finance setup, or enter it if you switch to Twelve Data.
-4. If you select Trading 212, enter the API key, API secret, and live vs practice environment. Leave the secret blank when editing options to keep the stored secret.
+4. If you select Trading 212, enter the API key, API secret, and live vs practice environment. Bagwatch checks the key pair when you save. Leave the secret blank when editing options to keep the stored secret.
 5. Choose the crypto price strategy.
 6. Optionally enter your CoinGecko API key.
 7. Choose the base currency for the portfolio.
@@ -186,7 +187,7 @@ Provider symbol tips:
 
 - use `cg:bitcoin` for an exact CoinGecko crypto id
 - use `yf:PKN.WA` or `yahoo:BTC-USD` for an exact Yahoo Finance symbol
-- use `t212:AAPL_US_EQ` for an exact Trading 212 listing when short names collide
+- use `t212:AAPL_US_EQ` for an exact Trading 212 listing when you hold the same symbol on more than one exchange
 - use an exact provider symbol when the user-facing symbol is ambiguous
 
 Pence and other minor units:
@@ -250,7 +251,7 @@ This is useful when you want to confirm symbol formats, API keys, or provider re
 - A tracked asset can be removed using the `Delete Position` action on the asset device.
 - Yahoo Finance support is experimental and unofficial, so it may break if Yahoo changes its endpoints.
 - When Yahoo Finance is the primary provider, stock quotes use pre-market and after-hours prices whenever Yahoo reports the session as anything other than closed. Daily change is measured against the previous regular close.
-- Trading 212 prices come from open positions only. The public API cannot quote a ticker you do not hold. FX conversion still uses Yahoo Finance.
+- Trading 212 prices come from open positions only. The public API cannot quote a ticker you do not hold, so those assets and FX conversion use Yahoo Finance.
 - The current accounting model is intentionally simple and useful: transaction-based, without turning the integration into accounting software.
 
 ## Star History

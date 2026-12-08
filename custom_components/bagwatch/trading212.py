@@ -20,17 +20,27 @@ from .models import AssetConfig, MarketQuote, major_currency
 
 T212_PROVIDER_PREFIXES = ("t212:", "trading212:")
 
-# Bagwatch-style suffix (AAPL.US, VOD.L, PKN.PL) -> fragments that appear in
-# Trading 212 tickers such as AAPL_US_EQ, VUSA_LSE_EQ, PKN_PL_EQ.
+# Bagwatch/Yahoo-style exchange suffix (AAPL.US, VOD.L, PKN.WA) -> fragments
+# that appear in Trading 212 tickers such as AAPL_US_EQ or PKN_PL_EQ. A dotted
+# suffix that is not listed here (BRK.B) is part of the symbol, not an exchange.
 _SUFFIX_HINTS: dict[str, tuple[str, ...]] = {
-    "US": ("_US_", "_US_EQ"),
-    "UK": ("_LSE_", "_LON_", "L_EQ"),
-    "L": ("_LSE_", "_LON_", "L_EQ"),
+    "US": ("_US_",),
+    "UK": ("_LSE_", "_LON_"),
+    "L": ("_LSE_", "_LON_"),
     "PL": ("_PL_", "_WAR_", "_WSE_", "_WA_"),
+    "WA": ("_PL_", "_WAR_", "_WSE_", "_WA_"),
     "DE": ("_DE_", "_GER_", "_FRA_", "_XET_"),
     "NL": ("_NL_", "_AMS_", "_NA_"),
+    "AS": ("_NL_", "_AMS_", "_NA_"),
     "FR": ("_FR_", "_PAR_", "_PA_"),
+    "PA": ("_FR_", "_PAR_", "_PA_"),
 }
+
+# Trading 212 writes symbols in capitals and marks London listings with a
+# lowercase "l" after the symbol (GSKl_EQ, VUSAl_EQ). That is the only
+# exchange letter known for sure; other lowercase letters are still stripped
+# from the symbol but do not identify an exchange.
+_SUFFIX_EXCHANGE_LETTERS: dict[str, str] = {"UK": "l", "L": "l"}
 
 
 @dataclass(slots=True, frozen=True)
@@ -180,21 +190,16 @@ def match_position(
     candidates = [
         position
         for position in positions
-        if _same_short_name(position, core)
+        if _same_symbol(position, core)
     ]
-    if not candidates:
-        # Last resort: ticker startswith CORE_ (AAPL_US_EQ for symbol AAPL).
-        candidates = [
-            position
-            for position in positions
-            if position.ticker.upper().startswith(f"{core.upper()}_")
-        ]
 
     if not candidates:
         return None
     if len(candidates) == 1:
         return candidates[0]
 
+    # Several listings of the same symbol are held: only an exchange suffix that
+    # picks exactly one of them is trusted. Anything else is left unpriced here.
     if suffix:
         hinted = [
             position
@@ -202,8 +207,6 @@ def match_position(
             if _ticker_matches_suffix(position.ticker, suffix)
         ]
         if len(hinted) == 1:
-            return hinted[0]
-        if hinted:
             return hinted[0]
 
     return None
@@ -240,7 +243,7 @@ def quotes_for_assets(
 
 
 def _split_symbol(symbol: str) -> tuple[str, str | None]:
-    """Split AAPL.US / VOD.L into (AAPL, US). Leave T212 tickers intact."""
+    """Split AAPL.US / VOD.L into (AAPL, US). Leave T212 tickers and BRK.B intact."""
     cleaned = symbol.strip()
     if "_" in cleaned:
         return cleaned, None
@@ -249,34 +252,46 @@ def _split_symbol(symbol: str) -> tuple[str, str | None]:
     core, suffix = cleaned.rsplit(".", 1)
     core = core.strip()
     suffix = suffix.strip().upper()
-    if not core or not suffix or len(suffix) > 4:
+    if not core or suffix not in _SUFFIX_HINTS:
         return cleaned, None
     return core, suffix
 
 
-def _same_short_name(position: Trading212Position, symbol_core: str) -> bool:
-    """True when the held instrument's short name equals the user symbol core."""
+def _ticker_parts(ticker: str) -> tuple[str, str | None]:
+    """Split a T212 ticker into its symbol and optional exchange letter.
+
+    AAPL_US_EQ -> (AAPL, None) and GSKl_EQ -> (GSK, l). Symbols are written in
+    capitals, so a trailing lowercase letter is an exchange code.
+    """
+    head = ticker.strip().split("_", 1)[0]
+    if len(head) > 1 and head[-1].islower():
+        return head[:-1], head[-1]
+    return head, None
+
+
+def _same_symbol(position: Trading212Position, symbol_core: str) -> bool:
+    """True when a held instrument is the user's symbol, not just a prefix of it.
+
+    Matches the instrument short name, or the symbol part of the ticker. A US
+    ticker such as CL_US_EQ (Colgate) must never match the symbol C (Citi).
+    """
     core = symbol_core.strip().upper()
     if not core:
         return False
     if position.short_name and position.short_name.strip().upper() == core:
         return True
-    ticker = position.ticker.upper()
-    if ticker == core or ticker.startswith(f"{core}_"):
-        return True
-    # London tickers like GSKl_EQ / BPl_EQ encode the listing with a trailing l.
-    if ticker.startswith(f"{core}L_"):
-        return True
-    return False
+    ticker_symbol, _ = _ticker_parts(position.ticker)
+    return ticker_symbol == core
 
 
 def _ticker_matches_suffix(ticker: str, suffix: str) -> bool:
     """True when a T212 ticker looks like it belongs to the given exchange suffix."""
     upper = ticker.upper()
-    for fragment in _SUFFIX_HINTS.get(suffix.upper(), (f"_{suffix.upper()}_",)):
-        if fragment.upper() in upper:
-            return True
-    return False
+    suffix = suffix.upper()
+    if any(fragment in upper for fragment in _SUFFIX_HINTS.get(suffix, ())):
+        return True
+    letter = _SUFFIX_EXCHANGE_LETTERS.get(suffix)
+    return letter is not None and _ticker_parts(ticker)[1] == letter
 
 
 def _inferred_currency(ticker: str) -> str | None:
@@ -284,7 +299,7 @@ def _inferred_currency(ticker: str) -> str | None:
     upper = ticker.upper()
     if "_US_" in upper:
         return "USD"
-    if "_LSE_" in upper or upper.endswith("L_EQ"):
+    if "_LSE_" in upper or _ticker_parts(ticker)[1] == "l":
         return "GBX"
     if "_PL_" in upper or "_WAR_" in upper or "_WSE_" in upper:
         return "PLN"
@@ -322,10 +337,11 @@ def _text(value: Any) -> str | None:
 
 
 def _decimal(value: Any) -> Decimal | None:
-    """Parse optional numerics."""
+    """Parse optional numerics; NaN and infinity count as missing."""
     if value in (None, ""):
         return None
     try:
-        return Decimal(str(value))
+        parsed = Decimal(str(value))
     except (InvalidOperation, TypeError):
         return None
+    return parsed if parsed.is_finite() else None

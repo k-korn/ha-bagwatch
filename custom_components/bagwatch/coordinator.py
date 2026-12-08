@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import logging
@@ -54,6 +55,7 @@ from .provider import (
     TwelveDataClient,
     YahooFinanceClient,
 )
+from .trading212 import explicit_trading212_ticker
 
 _LOGGER = logging.getLogger(__name__)
 LEGACY_SUBENTRY_TYPE_POSITION = "position"
@@ -74,6 +76,13 @@ def _is_rate_limit_error(err: MarketDataError) -> bool:
     """Return True when a provider rejected the call due to rate limiting."""
     message = str(err).lower()
     return "api credits" in message or "current minute" in message or "rate limit" in message
+
+
+def _without_trading212_symbol(asset: AssetConfig) -> AssetConfig:
+    """Drop a t212: provider symbol, which Yahoo Finance cannot resolve."""
+    if explicit_trading212_ticker(asset.provider_symbol) is None:
+        return asset
+    return dataclasses.replace(asset, provider_symbol=None)
 
 
 def _normalize_crypto_price_provider(value: str | None) -> str:
@@ -394,8 +403,13 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
     async def _async_fetch_trading212_results(
         self,
         assets: list[AssetConfig],
-    ) -> list[MarketQuote | MarketDataError]:
-        """Return one Trading 212 quote or error per asset, in asset order.
+    ) -> list[MarketQuote | BaseException]:
+        """Return one quote or error per asset, in asset order.
+
+        Trading 212 only prices open positions. Assets it does not hold (fully
+        sold, held at another broker, crypto) are priced from Yahoo Finance,
+        which already supplies FX in this mode. That keeps closed positions and
+        their realized gain in the portfolio totals.
 
         Trading 212 loads every open position in a single request, so one failed
         request fails every asset. Before the first successful refresh the error
@@ -409,10 +423,29 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
                 raise
             return [err for _ in assets]
 
+        unheld = [asset for asset in assets if asset.key not in held_quotes]
+        if unheld:
+            _LOGGER.debug(
+                "No open Trading 212 position for %s; using Yahoo Finance",
+                ", ".join(asset.display_name for asset in unheld),
+            )
+        fallback_results = await asyncio.gather(
+            *(
+                self._yahoo_finance_client.async_get_quote(_without_trading212_symbol(asset))
+                for asset in unheld
+            ),
+            return_exceptions=True,
+        )
+        fallback_by_key: dict[str, MarketQuote | BaseException] = {}
+        for asset, result in zip(unheld, fallback_results, strict=True):
+            if isinstance(result, Exception):
+                result = MarketDataError(
+                    f"no open Trading 212 position and Yahoo Finance failed: {result}"
+                )
+            fallback_by_key[asset.key] = result
+
         return [
-            held_quotes[asset.key]
-            if asset.key in held_quotes
-            else MarketDataError("no open Trading 212 position matches this asset")
+            held_quotes[asset.key] if asset.key in held_quotes else fallback_by_key[asset.key]
             for asset in assets
         ]
 

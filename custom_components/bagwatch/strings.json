@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Configure Bagwatch",
-        "description": "Set up the market data providers. Bagwatch supports Twelve Data, an experimental Yahoo Finance mode, and Trading 212 prices for stocks you currently hold there. Yahoo Finance is selected by default. Crypto can use the primary provider only, or CoinGecko first and then fall back to the selected primary provider.",
+        "description": "Set up the market data providers. Bagwatch supports Twelve Data, an experimental Yahoo Finance mode, and Trading 212 prices for stocks you currently hold there (other assets fall back to Yahoo Finance). Yahoo Finance is selected by default. Crypto can use the primary provider only, or CoinGecko first and then fall back to the selected primary provider.",
         "data": {
           "portfolio_name": "Portfolio name",
           "provider": "Primary market data provider",
@@ -36,7 +36,9 @@
       }
     },
     "error": {
-      "invalid_configuration": "The provider settings are invalid. Check the selected provider and API keys."
+      "invalid_configuration": "The provider settings are invalid. Check the selected provider and API keys.",
+      "t212_invalid_auth": "Trading 212 rejected the API key and secret, or the key lacks the Portfolio permission. Check the key, secret and live/practice environment.",
+      "t212_cannot_connect": "Could not reach Trading 212 (network error or rate limit). Try again in a moment."
     },
     "abort": {
       "already_configured": "This portfolio is already configured."
@@ -160,7 +162,7 @@
     "step": {
       "init": {
         "title": "Bagwatch options",
-        "description": "Update provider settings. Transactions are managed separately from the integration page. Trading 212 only prices instruments you currently hold in that account; it does not import the portfolio.",
+        "description": "Update provider settings. Transactions are managed separately from the integration page. Trading 212 only prices instruments you currently hold in that account; other assets use Yahoo Finance. It does not import the portfolio.",
         "data": {
           "portfolio_name": "Portfolio name",
           "provider": "Primary market data provider",
@@ -176,7 +178,9 @@
       }
     },
     "error": {
-      "invalid_configuration": "The provider settings are invalid. Check the selected provider and API keys."
+      "invalid_configuration": "The provider settings are invalid. Check the selected provider and API keys.",
+      "t212_invalid_auth": "Trading 212 rejected the API key and secret, or the key lacks the Portfolio permission. Check the key, secret and live/practice environment.",
+      "t212_cannot_connect": "Could not reach Trading 212 (network error or rate limit). Try again in a moment."
     }
   }
 }

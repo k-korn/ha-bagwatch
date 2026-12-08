@@ -265,3 +265,92 @@ def test_explicit_ticker_helper() -> None:
     assert explicit_trading212_ticker("AAPL_US_EQ") == "AAPL_US_EQ"
     assert explicit_trading212_ticker("yf:AAPL") is None
     assert explicit_trading212_ticker("AAPL") is None
+
+
+def _held(*tickers: str, short_names: bool = False) -> list:
+    """Positions for the given tickers, optionally with metadata short names."""
+    payload = [{"ticker": ticker, "quantity": 1, "currentPrice": 10} for ticker in tickers]
+    instruments = None
+    if short_names:
+        instruments = [
+            parse_instrument({"ticker": ticker, "shortName": ticker.split("_", 1)[0]})
+            for ticker in tickers
+        ]
+    return parse_positions(payload, instruments)
+
+
+def test_symbol_does_not_match_a_longer_us_ticker() -> None:
+    """C (Citi) must not be priced from CL_US_EQ (Colgate), nor AA from AAL."""
+    for short_names in (False, True):
+        assert match_position(_asset("C"), _held("CL_US_EQ", short_names=short_names)) is None
+        assert match_position(_asset("AA"), _held("AAL_US_EQ", short_names=short_names)) is None
+
+
+def test_exact_ticker_wins_over_prefix_lookalike() -> None:
+    """Holding both C and CL must still price C from C_US_EQ."""
+    for short_names in (False, True):
+        matched = match_position(_asset("C"), _held("C_US_EQ", "CL_US_EQ", short_names=short_names))
+        assert matched is not None and matched.ticker == "C_US_EQ"
+
+
+def test_share_class_dot_is_not_an_exchange_suffix() -> None:
+    """BRK.B must not be priced from a held BRK.A listing."""
+    assert match_position(_asset("BRK.B"), _held("BRK_A_US_EQ")) is None
+
+
+def test_london_letter_is_lowercase_only() -> None:
+    """BPl_EQ is BP on London; it is not a ticker for the symbol BPL."""
+    positions = _held("BPl_EQ")
+    assert match_position(_asset("BPL"), positions) is None
+    for symbol in ("BP", "BP.L", "BP.UK"):
+        matched = match_position(_asset(symbol), positions)
+        assert matched is not None and matched.ticker == "BPl_EQ"
+    assert positions[0].currency == "GBX"
+
+
+def test_london_suffix_picks_london_listing() -> None:
+    """With US and London listings held, .L and .US pick the right one."""
+    positions = _held("BP_US_EQ", "BPl_EQ")
+    assert match_position(_asset("BP"), positions) is None
+    assert match_position(_asset("BP.L"), positions).ticker == "BPl_EQ"
+    assert match_position(_asset("BP.US"), positions).ticker == "BP_US_EQ"
+
+
+def test_ambiguous_suffix_match_stays_unpriced() -> None:
+    """Two listings that both fit the suffix must not be guessed between."""
+    positions = _held("VUSAl_EQ", "VUSA_LSE_EQ")
+    assert match_position(_asset("VUSA.L"), positions) is None
+
+
+def test_documented_positions_payload_in_pence() -> None:
+    """The documented /equity/positions shape, for a London ETF priced in pence."""
+    payload = [
+        {
+            "instrument": {
+                "ticker": "VUSAl_EQ",
+                "name": "Vanguard S&P 500",
+                "isin": "IE00B3XXRP09",
+                "currency": "GBX",
+            },
+            "quantity": 3,
+            "currentPrice": 9012.5,
+            "averagePricePaid": 8000,
+            "walletImpact": {"currency": "GBP", "currentValue": 270.375},
+        }
+    ]
+    positions = parse_positions(payload)
+    matched = match_position(_asset("VUSA.L"), positions)
+    assert matched is not None
+    quote = position_to_quote(matched)
+    assert quote.currency == "GBP"
+    assert quote.price == Decimal("90.125")
+
+
+def test_non_finite_price_is_skipped() -> None:
+    """NaN or infinite prices must drop the position, not crash the refresh."""
+    payload = [
+        {"ticker": "AAPL_US_EQ", "currentPrice": float("nan")},
+        {"ticker": "MSFT_US_EQ", "currentPrice": float("inf")},
+        {"ticker": "NVDA_US_EQ", "currentPrice": 120},
+    ]
+    assert [position.ticker for position in parse_positions(payload)] == ["NVDA_US_EQ"]

@@ -15,7 +15,8 @@ from homeassistant.config_entries import (
     ConfigSubentryFlow,
     OptionsFlow,
 )
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     DateSelector,
     NumberSelector,
@@ -77,6 +78,7 @@ from .models import (
     group_transactions,
     parse_transactions_data,
 )
+from .provider import MarketDataError, Trading212AuthError, Trading212Client
 
 SUBENTRY_TYPE_TRANSACTION = "transaction"
 LEGACY_SUBENTRY_TYPE_POSITION = "position"
@@ -314,6 +316,28 @@ def _normalize_basic_input(
     }
 
 
+async def _async_trading212_error(
+    hass: HomeAssistant,
+    settings: dict[str, Any],
+) -> str | None:
+    """Check the Trading 212 key pair; return a form error key when it fails."""
+    if settings[CONF_PROVIDER] != PROVIDER_TRADING212:
+        return None
+    client = Trading212Client(
+        session=async_get_clientsession(hass),
+        api_key=settings[CONF_T212_API_KEY],
+        api_secret=settings[CONF_T212_API_SECRET],
+        environment=settings[CONF_T212_ENVIRONMENT],
+    )
+    try:
+        await client.async_validate()
+    except Trading212AuthError:
+        return "t212_invalid_auth"
+    except MarketDataError:
+        return "t212_cannot_connect"
+    return None
+
+
 def _resolve_transaction_fx_rate(
     user_input: dict[str, Any],
     *,
@@ -441,10 +465,14 @@ class BagwatchConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 await self.async_set_unique_id(normalized[CONF_PORTFOLIO_NAME].lower())
                 self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=normalized[CONF_PORTFOLIO_NAME],
-                    data=normalized,
-                )
+                t212_error = await _async_trading212_error(self.hass, normalized)
+                if t212_error is not None:
+                    errors["base"] = t212_error
+                else:
+                    return self.async_create_entry(
+                        title=normalized[CONF_PORTFOLIO_NAME],
+                        data=normalized,
+                    )
 
         return self.async_show_form(
             step_id="user",
@@ -479,7 +507,11 @@ class BagwatchOptionsFlow(OptionsFlow):
             except PortfolioValidationError:
                 errors["base"] = "invalid_configuration"
             else:
-                return self.async_create_entry(title="", data=normalized)
+                t212_error = await _async_trading212_error(self.hass, normalized)
+                if t212_error is not None:
+                    errors["base"] = t212_error
+                else:
+                    return self.async_create_entry(title="", data=normalized)
 
         return self.async_show_form(
             step_id="init",
