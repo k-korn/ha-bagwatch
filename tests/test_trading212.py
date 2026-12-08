@@ -367,6 +367,7 @@ def _quote(price: str, currency: str = "USD", previous_close: str | None = None)
         volume=1000,
         market_cap=Decimal("5e9"),
         dividend_yield=Decimal("1.5"),
+        market_state="POST",
     )
 
 
@@ -380,6 +381,7 @@ def test_day_stats_keep_trading212_price() -> None:
     assert merged.volume == 1000
     assert merged.market_cap == Decimal("5e9")
     assert merged.dividend_yield == Decimal("1.5")
+    assert merged.market_state == "POST"
 
 
 def test_day_stats_need_the_same_currency() -> None:
