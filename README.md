@@ -188,6 +188,7 @@ Provider symbol tips:
 - use `cg:bitcoin` for an exact CoinGecko crypto id
 - use `yf:PKN.WA` or `yahoo:BTC-USD` for an exact Yahoo Finance symbol
 - use `t212:AAPL_US_EQ` for an exact Trading 212 listing when you hold the same symbol on more than one exchange
+- with Trading 212, write European listings with their Yahoo exchange suffix (`SAP.DE`, `ASML.AS`, `ENI.MI`). The suffix lets Trading 212 matching find the holding, and makes Yahoo Finance supply the previous close for the same listing. A bare `SAP` sends Yahoo to the US share in USD, so the daily change stays empty
 - use an exact provider symbol when the user-facing symbol is ambiguous
 
 Pence and other minor units:
