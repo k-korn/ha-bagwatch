@@ -108,7 +108,7 @@ Bagwatch currently supports three primary provider modes:
 
 - **Yahoo Finance (experimental)** for stocks, ETFs, crypto, and FX without a Twelve Data key
 - **Twelve Data** for stocks, ETFs, crypto, and FX with an API key
-- **Trading 212** for live prices of stocks and ETFs you currently hold in that account (FX still uses Yahoo Finance)
+- **Trading 212** for live prices of stocks and ETFs you currently hold in that account (FX, previous close and daily change come from Yahoo Finance)
 
 Trading 212 cannot quote a ticker you do not hold. Any Bagwatch asset without a matching open T212 position is priced from Yahoo Finance instead. That covers positions you have fully sold (so their realized gain stays in the totals), assets held at another broker, and crypto. A `t212:` provider symbol only picks which held T212 listing to use; it is ignored for the Yahoo Finance fallback.
 
@@ -252,6 +252,7 @@ This is useful when you want to confirm symbol formats, API keys, or provider re
 - Yahoo Finance support is experimental and unofficial, so it may break if Yahoo changes its endpoints.
 - When Yahoo Finance is the primary provider, stock quotes use pre-market and after-hours prices whenever Yahoo reports the session as anything other than closed. Daily change is measured against the previous regular close.
 - Trading 212 prices come from open positions only. The public API cannot quote a ticker you do not hold, so those assets and FX conversion use Yahoo Finance.
+- Trading 212 positions carry only the current price. For held assets, the previous close (and so the daily change), volume, market cap and dividend yield come from Yahoo Finance. They stay empty when Yahoo's quote is in another currency than the Trading 212 listing, or its previous close is far from the Trading 212 price, since that means a different listing.
 - The current accounting model is intentionally simple and useful: transaction-based, without turning the integration into accounting software.
 
 ## Star History

@@ -55,7 +55,7 @@ from .provider import (
     TwelveDataClient,
     YahooFinanceClient,
 )
-from .trading212 import explicit_trading212_ticker
+from .trading212 import add_day_stats, explicit_trading212_ticker
 
 _LOGGER = logging.getLogger(__name__)
 LEGACY_SUBENTRY_TYPE_POSITION = "position"
@@ -409,7 +409,9 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
         Trading 212 only prices open positions. Assets it does not hold (fully
         sold, held at another broker, crypto) are priced from Yahoo Finance,
         which already supplies FX in this mode. That keeps closed positions and
-        their realized gain in the portfolio totals.
+        their realized gain in the portfolio totals. Held assets keep the Trading
+        212 price and take the previous close and day stats from Yahoo Finance,
+        since Trading 212 positions carry only the current price.
 
         Trading 212 loads every open position in a single request, so one failed
         request fails every asset. Before the first successful refresh the error
@@ -423,31 +425,56 @@ class BagwatchCoordinator(DataUpdateCoordinator[PortfolioSnapshot]):
                 raise
             return [err for _ in assets]
 
-        unheld = [asset for asset in assets if asset.key not in held_quotes]
+        unheld = [asset.display_name for asset in assets if asset.key not in held_quotes]
         if unheld:
             _LOGGER.debug(
                 "No open Trading 212 position for %s; using Yahoo Finance",
-                ", ".join(asset.display_name for asset in unheld),
+                ", ".join(unheld),
             )
-        fallback_results = await asyncio.gather(
+        yahoo_results = await asyncio.gather(
             *(
                 self._yahoo_finance_client.async_get_quote(_without_trading212_symbol(asset))
-                for asset in unheld
+                for asset in assets
             ),
             return_exceptions=True,
         )
-        fallback_by_key: dict[str, MarketQuote | BaseException] = {}
-        for asset, result in zip(unheld, fallback_results, strict=True):
-            if isinstance(result, Exception):
-                result = MarketDataError(
-                    f"no open Trading 212 position and Yahoo Finance failed: {result}"
-                )
-            fallback_by_key[asset.key] = result
 
-        return [
-            held_quotes[asset.key] if asset.key in held_quotes else fallback_by_key[asset.key]
-            for asset in assets
-        ]
+        results: list[MarketQuote | BaseException] = []
+        for asset, yahoo_result in zip(assets, yahoo_results, strict=True):
+            held_quote = held_quotes.get(asset.key)
+            if held_quote is None:
+                if isinstance(yahoo_result, Exception):
+                    yahoo_result = MarketDataError(
+                        f"no open Trading 212 position and Yahoo Finance failed: {yahoo_result}"
+                    )
+                results.append(yahoo_result)
+                continue
+
+            if isinstance(yahoo_result, BaseException):
+                _LOGGER.debug(
+                    "No Yahoo Finance day stats for '%s': %s",
+                    asset.display_name,
+                    yahoo_result,
+                )
+                results.append(held_quote)
+                continue
+
+            enriched = add_day_stats(held_quote, yahoo_result)
+            if enriched is None:
+                _LOGGER.debug(
+                    "Yahoo Finance quote for '%s' (%s %s, previous close %s) does not match "
+                    "the Trading 212 listing (%s %s); daily change unavailable",
+                    asset.display_name,
+                    yahoo_result.price,
+                    yahoo_result.currency,
+                    yahoo_result.previous_close,
+                    held_quote.price,
+                    held_quote.currency,
+                )
+                enriched = held_quote
+            results.append(enriched)
+
+        return results
 
     async def _async_fetch_quotes_for_holdings(
         self,
